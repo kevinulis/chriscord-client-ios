@@ -12,17 +12,18 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    # macOS 27 image with Xcode 27.x (default 27.1; 27.2 selected below)
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      # The app uses iOS 26 SDK APIs (e.g. .allowBluetoothHFP), so it needs Xcode 26+.
-      - name: Select Xcode 26
+      # The app uses iOS 26+ SDK APIs (e.g. .allowBluetoothHFP). Pin Xcode 27.2.
+      - name: Select Xcode 27.2
         run: |
-          XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
-          if [ -z "$XCODE" ]; then
-            echo "::error::No Xcode 26 on this runner. Installed:"; ls -d /Applications/Xcode*.app; exit 1
+          XCODE=/Applications/Xcode_27.2.app
+          if [ ! -d "$XCODE" ]; then
+            echo "::error::Xcode 27.2 not on this runner. Installed:"; ls -d /Applications/Xcode*.app; exit 1
           fi
           echo "Using $XCODE"
           sudo xcode-select -s "$XCODE"
