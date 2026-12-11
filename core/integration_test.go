@@ -77,7 +77,9 @@ func desktopNewGeneration(t *testing.T, c *Client, boardID string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		boxes = append(boxes, map[string]string{"recipient": strings.ToLower(m.PublicKey), "box": box})
+		rcpt := strings.ToLower(m.PublicKey)
+		boxes = append(boxes, map[string]string{"recipient": rcpt, "box": box,
+			"pq": pqSign64(c.id.idPriv, boxSigMessage(boardID, gen, c.id.idHex, rcpt, box))})
 	}
 	if err := c.call("POST", "/api/boards/"+boardID+"/keys", map[string]interface{}{"generation": gen, "boxes": boxes}, nil); err != nil {
 		t.Fatal(err)
@@ -109,8 +111,10 @@ func desktopSharePending(t *testing.T, c *Client) int {
 			continue
 		}
 		box, _ := sealBox(c.id, p.Recipient.PublicKey, enc, mustEK(t, *p.Recipient.PQKey), p.BoardID, p.Generation, key)
+		rcpt := strings.ToLower(p.Recipient.PublicKey)
 		boxes = append(boxes, map[string]interface{}{"board_id": p.BoardID, "generation": p.Generation,
-			"recipient": strings.ToLower(p.Recipient.PublicKey), "box": box})
+			"recipient": rcpt, "box": box,
+			"pq": pqSign64(c.id.idPriv, boxSigMessage(p.BoardID, p.Generation, c.id.idHex, rcpt, box))})
 	}
 	if len(boxes) > 0 {
 		if err := c.call("POST", "/api/e2ee/boxes", map[string]interface{}{"boxes": boxes}, nil); err != nil {

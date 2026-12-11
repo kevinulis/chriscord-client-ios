@@ -41,6 +41,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -49,6 +50,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/hkdf"
 )
@@ -267,21 +269,91 @@ func VerifyCloudSig(pubHex, sigHex string, msg []byte) bool {
 		ed25519.Verify(pub, msg, sig)
 }
 
+// ── Quantum-safe signatures ────────────────────────────────────────────────
+//
+// Besides its Ed25519 key, an account has an ML-DSA-65 key (FIPS 204),
+// derived from the same seed by the app (pqsign.go there). The account
+// registers it once — Ed25519 signs "this ML-DSA key is mine"
+// (CloudPQBindMessage, the same bytes the app publishes to chat servers) —
+// and from then on every signed action carries an ML-DSA signature over
+// the same CloudSigMessage as well (pq_signature). Forging an action then
+// takes breaking both, which a quantum computer alone can't. The key never
+// changes (it comes from the seed), so the service refuses a different one.
+
+// CloudPQContext is ML-DSA's context string for chriscord's signatures (the
+// app's pqSigCtx).
+const CloudPQContext = "chriscord-v1"
+
+// CloudPQBindMessage is what the Ed25519 key signs to vouch for its ML-DSA
+// key (the app's pqIDBindMessage).
+func CloudPQBindMessage(edPub, pqKey []byte) []byte {
+	m := []byte("chriscord-pqid-v1/bind\x00ed25519+mldsa65\x00")
+	m = append(m, edPub...)
+	return append(m, pqKey...)
+}
+
+// ParseCloudPQKey reads a base64 ML-DSA-65 public key.
+func ParseCloudPQKey(b64 string) (*mldsa65.PublicKey, bool) {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(raw) != mldsa65.PublicKeySize {
+		return nil, false
+	}
+	var pk mldsa65.PublicKey
+	if pk.UnmarshalBinary(raw) != nil {
+		return nil, false
+	}
+	return &pk, true
+}
+
+// VerifyCloudPQSig checks a base64 ML-DSA-65 signature over msg.
+func VerifyCloudPQSig(pqKeyB64, sigB64 string, msg []byte) bool {
+	pk, ok := ParseCloudPQKey(pqKeyB64)
+	if !ok {
+		return false
+	}
+	sig, err := base64.StdEncoding.DecodeString(sigB64)
+	return err == nil && len(sig) == mldsa65.SignatureSize && mldsa65.Verify(pk, msg, []byte(CloudPQContext), sig)
+}
+
+// VerifyCloudPQBind checks that the Ed25519 key pubHex vouches (bindHex)
+// for the ML-DSA key pqKeyB64.
+func VerifyCloudPQBind(pubHex, pqKeyB64, bindHex string) bool {
+	pub, err1 := hex.DecodeString(pubHex)
+	raw, err2 := base64.StdEncoding.DecodeString(pqKeyB64)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if _, ok := ParseCloudPQKey(pqKeyB64); !ok {
+		return false
+	}
+	return VerifyCloudSig(pubHex, bindHex, CloudPQBindMessage(pub, raw))
+}
+
 // ── Recovery keys ──────────────────────────────────────────────────────────
 
 var recoveryEnc = base32.StdEncoding.WithPadding(base32.NoPadding)
 
-// NewRecoveryKey makes a recovery key: 20 random bytes, shown as eight
+// Recovery key lengths. New keys are 32 random bytes (256 bits): it opens
+// the account on its own, so it gets the same margin as every other key,
+// against a quantum computer (Grover's search) too. Keys made before are
+// 20 bytes and keep working — they're fed through HKDF, so the length
+// changes nothing else.
+const (
+	recoveryKeyLen    = 32
+	recoveryKeyLenOld = 20
+)
+
+// NewRecoveryKey makes a recovery key: 32 random bytes, shown as thirteen
 // groups of four (A–Z, 2–7).
 func NewRecoveryKey() ([]byte, string, error) {
-	raw := make([]byte, 20)
+	raw := make([]byte, recoveryKeyLen)
 	if _, err := rand.Read(raw); err != nil {
 		return nil, "", err
 	}
 	s := recoveryEnc.EncodeToString(raw)
-	groups := make([]string, 0, 8)
+	groups := make([]string, 0, (len(s)+3)/4)
 	for i := 0; i < len(s); i += 4 {
-		groups = append(groups, s[i:i+4])
+		groups = append(groups, s[i:min(i+4, len(s))])
 	}
 	return raw, strings.Join(groups, "-"), nil
 }
@@ -304,8 +376,8 @@ func ParseRecoveryKey(s string) ([]byte, error) {
 		}
 	}
 	raw, err := recoveryEnc.DecodeString(b.String())
-	if err != nil || len(raw) != 20 {
-		return nil, errors.New("that doesn't look like a recovery key (it's 32 letters and numbers, like ABCD-EFGH-…)")
+	if err != nil || (len(raw) != recoveryKeyLen && len(raw) != recoveryKeyLenOld) {
+		return nil, errors.New("that doesn't look like a recovery key (it's 52 letters and numbers, like ABCD-EFGH-… — or 32 for one made before December 2026)")
 	}
 	return raw, nil
 }

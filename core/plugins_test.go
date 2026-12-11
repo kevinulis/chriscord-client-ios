@@ -149,7 +149,7 @@ func TestPluginCommandOnALane(t *testing.T) {
 	if hello["type"] != "plugin_lane" || hello["plugin"] != "music" {
 		t.Fatalf("expected a lane hello, got %v", hello)
 	}
-	k, h, err := laneAcceptAtPlugin(pluginHex, encPriv, hello["eph"].(string), hello["data"].(string), time.Now())
+	k, h, err := laneAcceptAtPlugin(pluginHex, encPriv, nil, hello["eph"].(string), "", hello["data"].(string), time.Now())
 	if err != nil {
 		t.Fatalf("the plugin couldn't accept the lane: %v", err)
 	}

@@ -201,11 +201,11 @@ private struct MediaThumb: View {
                 Image(uiImage: thumbnail)
                     .resizable()
                     .scaledToFit()
-                    .frame(maxWidth: 280, maxHeight: 320, alignment: .leading)
+                    .frame(width: pictureSize.width, height: pictureSize.height)
             } else {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(store.palette.bgMid)
-                    .frame(width: 220, height: 160)
+                    .frame(width: pictureSize.width, height: pictureSize.height)
                     .overlay {
                         if held {
                             heldLabel
@@ -294,10 +294,25 @@ private struct MediaThumb: View {
         .accessibilityLabel("Picture not loaded, to save data. Tap to load.")
     }
 
+    /// Its shape (height ÷ width): from the picture once it's here, else
+    /// what the app that sent it said, else not known.
+    private var shape: CGFloat? {
+        if let t = thumbnail, t.size.width > 0 { return t.size.height / t.size.width }
+        return attachment.sentShape
+    }
+
+    /// The picture's size in the chat: fitted into 280 × 320, the same
+    /// before it loads as after when its shape is known, so the chat doesn't
+    /// move when it arrives. (Pictures from older apps: a placeholder box.)
+    private var pictureSize: CGSize {
+        guard let r = shape, r > 0 else { return CGSize(width: 220, height: 160) }
+        return CGSize(width: min(280, 320 / r), height: min(320, 280 * r))
+    }
+
     /// The card's height: the video's own shape, within limits.
     private var videoHeight: CGFloat {
-        guard let t = thumbnail, t.size.width > 0 else { return 158 }
-        return min(340, max(140, 280 * t.size.height / t.size.width))
+        guard let r = shape else { return 158 }
+        return min(340, max(140, 280 * r))
     }
 
     private var videoCard: some View {

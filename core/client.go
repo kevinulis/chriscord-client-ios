@@ -118,6 +118,12 @@ var wsDialer = &websocket.Dialer{
 func NewClient(dataDir string) *Client {
 	os.MkdirAll(dataDir, 0700)
 	c := &Client{dataDir: dataDir}
+	certPinsMu.Lock()
+	certPinsDir, certPins = dataDir, nil // server certificates (servertls.go)
+	certPinsMu.Unlock()
+	pqIDMu.Lock()
+	pqIDDir, pqIDs = dataDir, nil // pinned ML-DSA keys (pqsign.go)
+	pqIDMu.Unlock()
 	c.e2 = newE2E(c)
 	c.callKeys = newCallCrypto(c)
 	c.roster = newRosterClient(c)
@@ -235,10 +241,13 @@ func (c *Client) RemoveServer(domain string) {
 
 // ── HTTP helpers ──────────────────────────────────────────────────────────
 
+// normaliseHTTP is a server's base URL. An address without a scheme is
+// https:// — plain http:// only when it says so (servertls.go).
 func normaliseHTTP(domain string) string {
 	d := strings.TrimRight(domain, "/")
-	if !strings.HasPrefix(d, "http://") && !strings.HasPrefix(d, "https://") {
-		return "http://" + d
+	l := strings.ToLower(d)
+	if !strings.HasPrefix(l, "http://") && !strings.HasPrefix(l, "https://") {
+		return "https://" + d
 	}
 	return d
 }
@@ -311,31 +320,44 @@ func (c *Client) callCtx(ctx context.Context, method, path string, body, out int
 // ── Finding and joining servers ───────────────────────────────────────────
 
 // ResolveServerAddress turns "myserver.com" or "192.168.1.10:7070" into a
-// full base URL, trying https first and then http (as the desktop does).
+// full base URL. Without a scheme it's https:// — never quietly plain
+// http:// (anyone on the network could read and change that). An http://
+// address moves to https:// when the server takes it (secureBase). A server
+// that only speaks plain HTTP is reached only by typing http:// in front.
 func (c *Client) ResolveServerAddress(input string) (string, error) {
 	addr := strings.TrimRight(strings.TrimSpace(input), "/")
 	if addr == "" {
 		return "", errors.New("enter the server's address")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
 	lower := strings.ToLower(addr)
-	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
-		return addr, nil
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		return "https://" + addr[len("https://"):], nil
+	case strings.HasPrefix(lower, "http://"):
+		return secureBase(ctx, "http://"+addr[len("http://"):])
 	}
-	cl := &http.Client{Timeout: 4 * time.Second}
-	var last error
-	for _, scheme := range []string{"https://", "http://"} {
-		resp, err := cl.Get(scheme + addr + "/api/info")
-		if err != nil {
-			last = err
-			continue
-		}
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+addr+"/api/info", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := httpClient.Do(req)
+	if err == nil {
 		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			return scheme + addr, nil
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("couldn't reach a chriscord server at %s (HTTP %d)", addr, resp.StatusCode)
 		}
-		last = fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "https://" + addr, nil
 	}
-	return "", fmt.Errorf("couldn't reach a chriscord server at %s (%v)", addr, last)
+	var cu *certUnknownError
+	if errors.As(err, &cu) {
+		return "https://" + addr, nil // a self-made certificate: connecting pins it
+	}
+	if f := friendlyNetError(err); f != err {
+		return "", f
+	}
+	return "", fmt.Errorf("couldn't reach a chriscord server at %s (%v)", addr, err)
 }
 
 // ServerInfo is GET /api/info as JSON (name, requires_key, description…).
@@ -345,16 +367,40 @@ func (c *Client) ServerInfo(domain string) (string, error) {
 	return string(raw), err
 }
 
-var inviteRe = regexp.MustCompile(`^(?i)(https?://[^/\s]+)/invite/([A-Za-z0-9]{6,32})/?(?:#k=([A-Za-z0-9_-]{43}))?$`)
+// An invite link: https://host/invite/CODE, then after a "#" (so it never
+// reaches the server) k=<the signed member list's invite secret> and/or
+// c=<the server's certificate fingerprint>, joined by "&".
+var inviteRe = regexp.MustCompile(`^(?i)(https?://[^/\s]+)/invite/([A-Za-z0-9]{6,32})/?(?:#((?:k|c)=[A-Za-z0-9_-]{43}(?:&(?:k|c)=[A-Za-z0-9_-]{43})?))?$`)
 
-// ParseInvite splits an invite link into its server and code, as JSON
-// {"base","code","signed"}; "" if it isn't one.
-func ParseInvite(link string) string {
+type inviteParts struct{ base, code, k, cert string }
+
+func parseInviteLink(link string) (inviteParts, bool) {
 	m := inviteRe.FindStringSubmatch(strings.TrimSpace(link))
 	if m == nil {
+		return inviteParts{}, false
+	}
+	p := inviteParts{base: m[1], code: m[2]}
+	for _, kv := range strings.Split(m[3], "&") {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			switch strings.ToLower(k) {
+			case "k":
+				p.k = v
+			case "c":
+				p.cert = v
+			}
+		}
+	}
+	return p, true
+}
+
+// ParseInvite splits an invite link into its server and code, as JSON
+// {"base","code","signed","cert"}; "" if it isn't one.
+func ParseInvite(link string) string {
+	p, ok := parseInviteLink(link)
+	if !ok {
 		return ""
 	}
-	b, _ := json.Marshal(map[string]interface{}{"base": m[1], "code": m[2], "signed": m[3] != ""})
+	b, _ := json.Marshal(map[string]interface{}{"base": p.base, "code": p.code, "signed": p.k != "", "cert": p.cert})
 	return string(b)
 }
 
@@ -366,11 +412,14 @@ func (c *Client) Connect(domain, serverKey string) error {
 
 // JoinInvite joins through an invite link (https://host/invite/CODE).
 func (c *Client) JoinInvite(link string) error {
-	m := inviteRe.FindStringSubmatch(strings.TrimSpace(link))
-	if m == nil {
+	p, ok := parseInviteLink(link)
+	if !ok {
 		return errors.New("that isn't a chriscord invite link")
 	}
-	return c.connect(m[1], "", m[2])
+	// The link says which certificate the server has: check it, rather than
+	// trusting whatever the first connection shows (servertls.go).
+	expectServerCertificate(p.base, p.cert)
+	return c.connect(p.base, "", p.code)
 }
 
 func registeredAs(msg string) string {
@@ -417,7 +466,21 @@ func (c *Client) connectLocked(domain, serverKey, invite string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	base := normaliseHTTP(domain)
+	// This connect may pin the server's certificate the first time
+	// (servertls.go), and goes over HTTPS whenever the server can.
+	release := allowPinning(hostPortOf(domain))
+	defer release()
+	base, err := secureBase(ctx, domain)
+	if err != nil {
+		return err
+	}
+	if hp := hostPortOf(base); hp != hostPortOf(domain) {
+		defer allowPinning(hp)() // https on another port than the address implied
+	}
+	if !strings.EqualFold(base, normaliseHTTP(domain)) {
+		log.Printf("tls: %s now takes encrypted connections — using %s", domain, base)
+		domain = base // the saved entry follows (upsertServer matches either scheme)
+	}
 
 	username := c.StoredUsername()
 	for _, s := range c.loadServers() {
@@ -442,17 +505,28 @@ func (c *Client) connectLocked(domain, serverKey, invite string) error {
 			Nonce string `json:"nonce"`
 		}
 		if err := doReq(ctx, "POST", base+"/api/challenge", "", map[string]string{"public_key": id.idHex}, &ch); err != nil {
-			return fmt.Errorf("challenge failed: %w", err)
+			if f := friendlyNetError(err); f != err {
+				return f
+			}
+			return explainHTTPSRequired(domain, fmt.Errorf("challenge failed: %w", err))
 		}
-		nonce, err := hex.DecodeString(ch.Nonce)
-		if err != nil {
+		if nb, err := hex.DecodeString(ch.Nonce); err != nil || len(nb) < 16 {
 			return errors.New("server sent a malformed nonce")
+		}
+		// Sign that this is a sign-in, to this server (the certificate the
+		// challenge just came over), with this nonce — never the server's
+		// bytes on their own (servertls.go).
+		binding, err := joinBinding(base)
+		if err != nil {
+			return err
 		}
 		body := map[string]interface{}{
 			"username":   username,
 			"public_key": id.idHex,
 			"nonce":      ch.Nonce,
-			"signature":  hex.EncodeToString(ed25519.Sign(id.idPriv, nonce)),
+			"signature":  hex.EncodeToString(ed25519.Sign(id.idPriv, joinMessage(binding, ch.Nonce, id.idHex))),
+			"sig_v":      2,
+			"binding":    binding,
 		}
 		if serverKey != "" {
 			body["server_key"] = serverKey
@@ -473,11 +547,17 @@ func (c *Client) connectLocked(domain, serverKey, invite string) error {
 
 	display := domain
 	var info struct {
-		Name string `json:"name"`
+		Name   string `json:"name"`
+		PQSigs bool   `json:"pq_sigs"`
 	}
-	if doReq(ctx, "GET", base+"/api/info", "", nil, &info) == nil && info.Name != "" {
-		display = info.Name
+	says := false
+	if doReq(ctx, "GET", base+"/api/info", "", nil, &info) == nil {
+		if info.Name != "" {
+			display = info.Name
+		}
+		says = info.PQSigs
 	}
+	notePQServer(domain, says) // whether ML-DSA signatures are required here (pqsign.go)
 	c.upsertServer(SavedServer{Domain: domain, ServerKey: serverKey, DisplayName: display, LastUsername: join.Username})
 
 	wsURL := httpToWS(base) + "/ws?token=" + url.QueryEscape(join.Token) + "&status=online"

@@ -51,6 +51,11 @@ type rosterPin struct {
 	// Channels someone lost access to since their newest key: the next
 	// message there starts a new key (as the desktop).
 	Rotate map[string]bool `json:"rotate,omitempty"`
+	// Rules: the rules (roster.go: rosterRules) Head was worked out under;
+	// a pin from older rules takes the head these give, once (as the
+	// desktop). RulesAt: when this phone moved to them.
+	Rules   int   `json:"rules,omitempty"`
+	RulesAt int64 `json:"rules_at,omitempty"`
 }
 
 type rosterClient struct {
@@ -257,6 +262,12 @@ func (rc *rosterClient) integrateLocked(fresh []RosterEntry, lastSeq int64) {
 			case rc.pin.Applied > len(rc.entries):
 				why = fmt.Sprintf("is missing changes this phone has already seen (it has %d, this phone had %d)", len(rc.entries), rc.pin.Applied)
 			case rc.pin.Head != "" && headPrefix(r.Head) != rc.pin.Head:
+				if rc.pin.Rules < rosterRulesHeads {
+					// Worked out under older rules, which could differ from
+					// app to app (roster.go: checkedSigners).
+					log.Printf("roster: the member list's code is %s under this version's rules (was %s here) — taking it", headPrefix(r.Head), rc.pin.Head)
+					break
+				}
 				why = "isn't the one this phone saw before: changes it had seen were altered"
 			}
 			if why != "" {
@@ -284,6 +295,12 @@ func (rc *rosterClient) integrateLocked(fresh []RosterEntry, lastSeq int64) {
 	}
 	rc.pin.Applied = rc.r.Applied + len(rc.r.Rejected)
 	rc.pin.Head = headPrefix(rc.r.Head)
+	if rc.pin.Rules < rosterRules {
+		if rc.pin.Rules < rosterRulesHeads {
+			rc.pin.RulesAt = time.Now().Unix()
+		}
+		rc.pin.Rules = rosterRules
+	}
 	rc.savePin(rc.scope, rc.pin)
 }
 

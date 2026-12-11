@@ -122,7 +122,7 @@ func (c *Client) fetchBytes(path string, limit int64) ([]byte, error) {
 // server list.
 func (c *Client) ServerIcon(domain string) ([]byte, error) {
 	if !strings.Contains(domain, "://") {
-		domain = "http://" + domain
+		domain = "https://" + domain
 	}
 	resp, err := httpClient.Get(normaliseHTTP(domain) + "/api/server/icon")
 	if err != nil {

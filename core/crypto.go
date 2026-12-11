@@ -103,6 +103,11 @@ type member struct {
 	Sig       *string `json:"sig"`
 	PQKey     *string `json:"pq_key,omitempty"`
 	PQSig     *string `json:"pq_sig,omitempty"`
+	// Their ML-DSA-65 key and its two signatures (pqsign.go); nil from
+	// older apps.
+	PQID     *string `json:"pq_id,omitempty"`
+	PQIDBind *string `json:"pq_id_bind,omitempty"`
+	PQIDSig  *string `json:"pq_id_sig,omitempty"`
 }
 
 // memberEncKey checks a member's X25519 key against their identity key.
@@ -136,6 +141,11 @@ func memberPQKey(m member) ([32]byte, *mlkem.EncapsulationKey768, bool) {
 	sig, err3 := hex.DecodeString(*m.PQSig)
 	if err1 != nil || err2 != nil || err3 != nil || len(id) != ed25519.PublicKeySize ||
 		len(ek) != mlkem.EncapsulationKeySize768 || !ed25519.Verify(id, encBundleMessage(enc[:], ek), sig) {
+		return enc, nil, false
+	}
+	// The quantum-safe signature over the same keys (pqsign.go): required
+	// once this account's ML-DSA key is pinned.
+	if !pqCheckMember(strings.ToLower(m.PublicKey), m.PQID, m.PQIDBind, m.PQIDSig, enc[:], ek) {
 		return enc, nil, false
 	}
 	k, err := mlkem.NewEncapsulationKey768(ek)
@@ -288,6 +298,11 @@ type fileMeta struct {
 	Key     string `json:"k"`
 	Spoiler bool   `json:"s,omitempty"`
 	Missing bool   `json:"x,omitempty"`
+	// The picture or video's width and height as shown (mediashape.go),
+	// so other apps keep its space before downloading it. omitempty: apps
+	// from before just don't see them.
+	W int `json:"w,omitempty"`
+	H int `json:"h,omitempty"`
 }
 
 type textImport struct {

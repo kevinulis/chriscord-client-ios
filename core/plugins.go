@@ -44,6 +44,8 @@ const (
 	// A command sent just before the plugin forgot its lane is sent again on
 	// the new one, if it's this recent.
 	laneResendWithin = 30 * time.Second
+	// At most one new lane per plugin this often after a refusal.
+	laneReopenWithin = 30 * time.Second
 	lanePinsFile     = "lane_plugins.json"
 )
 
@@ -56,6 +58,8 @@ type lanePlugin struct {
 	PublicKey string  `json:"public_key"`
 	EncKey    *string `json:"enc_key"`
 	EncSig    *string `json:"enc_sig"`
+	PQKey     *string `json:"pq_key"` // its ML-KEM key, for quantum-safe lanes (lanePQKey)
+	PQSig     *string `json:"pq_sig"`
 }
 
 // appLane is one open lane, to one plugin.
@@ -82,6 +86,11 @@ type laneClient struct {
 	// Identity keys of plugins seen taking lanes on this server.
 	pinned map[string]bool
 	domain string
+	// When each plugin's lane was last opened again after it said it didn't
+	// know one (plugin_lane_gone): only once in laneReopenWithin, so a
+	// plugin that refuses every lane can't set off a loop of new ones (each
+	// counted against the server's limit on plugin commands).
+	reopened map[string]time.Time
 }
 
 func newLaneClient(c *Client) *laneClient {
@@ -345,7 +354,11 @@ func (lc *laneClient) lane(id string) (*appLane, error) {
 	if me == nil {
 		return nil, errors.New("not signed in")
 	}
-	k, eph, hello, err := laneOpenFromApp(p.PublicKey, enc, me.idPriv, lc.c.Username())
+	ek, err := lanePQKey(p.PublicKey, enc[:], p.PQKey, p.PQSig)
+	if err != nil {
+		return nil, errors.New(p.Name + ": " + err.Error())
+	}
+	k, eph, kem, hello, err := laneOpenFromApp(p.PublicKey, enc, ek, me.idPriv, lc.c.Username())
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +371,11 @@ func (lc *laneClient) lane(id string) (*appLane, error) {
 	lc.lanes[id] = l
 	lc.bySID[k.SID] = l
 	lc.mu.Unlock()
-	if err := lc.c.writeJSON(map[string]interface{}{"type": "plugin_lane", "plugin": id, "sid": k.SID, "n": 0, "eph": eph, "data": hello}); err != nil {
+	open := map[string]interface{}{"type": "plugin_lane", "plugin": id, "sid": k.SID, "n": 0, "eph": eph, "data": hello}
+	if kem != "" {
+		open["kem"] = kem
+	}
+	if err := lc.c.writeJSON(open); err != nil {
 		lc.mu.Lock()
 		if lc.lanes[id] == l {
 			lc.dropLocked(id)
@@ -639,9 +656,26 @@ func (lc *laneClient) incoming(raw []byte) {
 		}
 		boards := lc.panels[l.plugin]
 		lc.dropLocked(l.plugin)
+		if lc.reopened == nil {
+			lc.reopened = map[string]time.Time{}
+		}
+		again := time.Since(lc.reopened[l.plugin]) < laneReopenWithin
+		if !again {
+			lc.reopened[l.plugin] = time.Now()
+		}
+		name := lc.plugins[l.plugin].Name
 		lc.mu.Unlock()
 		for b := range boards {
 			lc.emitPanel(l.plugin, b, nil)
+		}
+		if again {
+			// It refused the new one too: it isn't going to take one from
+			// this account right now. Say so, rather than trying forever.
+			if name == "" {
+				name = "The plugin"
+			}
+			lc.emitReply(l.plugin, "", name+" refused this app's encrypted connection. Its log says why (look for \"a lane from … refused\").", true, "")
+			return
 		}
 		go func() {
 			nl, err := lc.lane(l.plugin)

@@ -3,6 +3,7 @@ module github.com/chriso13541/chriscord-ios/core
 go 1.24
 
 require (
+	github.com/cloudflare/circl v1.6.4
 	github.com/gorilla/websocket v1.5.3
 	github.com/pion/ice/v2 v2.3.38
 	github.com/pion/interceptor v0.1.29

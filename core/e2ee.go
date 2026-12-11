@@ -113,12 +113,19 @@ func (e *e2eState) ensurePublished() {
 	scope := e.scope
 	e.mu.Unlock()
 	ek := id.pqDK.EncapsulationKey().Bytes()
-	err := e.c.call("PUT", "/api/e2ee/enc-key", map[string]string{
+	body := map[string]string{
 		"enc_key": hex.EncodeToString(id.encPub[:]),
 		"sig":     hex.EncodeToString(ed25519.Sign(id.idPriv, encKeyMessage(id.encPub[:]))),
 		"pq_key":  hex.EncodeToString(ek),
 		"pq_sig":  hex.EncodeToString(ed25519.Sign(id.idPriv, encBundleMessage(id.encPub[:], ek))),
-	}, nil)
+	}
+	// And the ML-DSA key vouching for them (pqsign.go).
+	if f, err := pqIdentityFields(id.idPriv, id.encPub[:], ek); err == nil {
+		for k, v := range f {
+			body[k] = v
+		}
+	}
+	err := e.c.call("PUT", "/api/e2ee/enc-key", body, nil)
 	if err != nil {
 		log.Printf("publishing encryption key: %v", err)
 		return
@@ -134,6 +141,7 @@ type keysResp struct {
 	Boxes  []struct {
 		Generation int    `json:"generation"`
 		Box        string `json:"box"`
+		PQ         string `json:"pq"` // the sealer's ML-DSA signature (pqsign.go)
 		Sender     member `json:"sender"`
 	} `json:"boxes"`
 	Members []member `json:"members"`
@@ -158,13 +166,32 @@ func (e *e2eState) fetch(boardID string) (*boardKeys, error) {
 		if b.Sender.Username != "" {
 			e.pin(domain, b.Sender.Username, b.Sender.PublicKey)
 		}
+		// The sealer's ML-DSA signature (pqsign.go): a bad one means someone
+		// else made this box; none (an older app, an older box) leaves it
+		// readable but not to send with (classical).
+		sender := strings.ToLower(b.Sender.PublicKey)
+		memberPQKey(b.Sender) // pins their ML-DSA key, if they've published one
+		pqOK := false
+		if b.PQ != "" {
+			if pk, pinned := pqIdentityOf(sender); pinned {
+				if pqOK = pqVerify64(pk, boxSigMessage(boardID, b.Generation, sender, id.idHex, b.Box), b.PQ); !pqOK {
+					log.Printf("key for %s gen %d has a bad quantum-safe signature — ignored", boardID, b.Generation)
+					continue
+				}
+			}
+		}
+		// An X25519-only box: only for old history (pqsign.go).
+		if !strings.HasPrefix(b.Box, pqBoxPrefix) && !classicalAllowed(domain, boardID, r.Latest, b.Generation) {
+			log.Printf("e2ee: an X25519-only key for %s (generation %d) is newer than any app makes them — refused", boardID, b.Generation)
+			continue
+		}
 		key, classical, err := openBox(id, b.Sender.PublicKey, senderEnc, boardID, b.Generation, b.Box)
 		if err != nil {
 			log.Printf("key for %s gen %d didn't open: %v", boardID, b.Generation, err)
 			continue
 		}
 		bk.keys[b.Generation] = key
-		if classical {
+		if classical || (!pqOK && sender != id.idHex && serverPQSigs.Load()) {
 			bk.classical[b.Generation] = true
 		}
 	}
@@ -316,6 +343,8 @@ type attachment struct {
 	Size      int64  `json:"size"`
 	Encrypted bool   `json:"encrypted"`
 	Missing   bool   `json:"missing"`
+	Width     int    `json:"width,omitempty"` // as shown, if the sender said
+	Height    int    `json:"height,omitempty"`
 }
 
 type replyPreview struct {
@@ -349,7 +378,7 @@ func (e *e2eState) open(w wireMessage) message {
 	}
 	if p != nil && len(p.A) > 0 {
 		for _, f := range p.A {
-			m.Attachments = append(m.Attachments, attachment{ID: e.c.registerFile(f), Name: f.Name, Mime: f.Mime, Size: f.Size, Encrypted: true, Missing: f.Missing})
+			m.Attachments = append(m.Attachments, attachment{ID: e.c.registerFile(f), Name: f.Name, Mime: f.Mime, Size: f.Size, Encrypted: true, Missing: f.Missing, Width: f.W, Height: f.H})
 		}
 	} else {
 		for _, a := range w.Attachments {
@@ -525,14 +554,17 @@ func (e *e2eState) newGeneration(boardID string, bk *boardKeys) error {
 			continue
 		}
 		haveSelf = haveSelf || strings.EqualFold(m.PublicKey, id.idHex)
-		boxes = append(boxes, map[string]string{"recipient": strings.ToLower(m.PublicKey), "box": box})
+		rcpt := strings.ToLower(m.PublicKey)
+		boxes = append(boxes, map[string]string{"recipient": rcpt, "box": box,
+			"pq": pqSign64(id.idPriv, boxSigMessage(boardID, gen, id.idHex, rcpt, box))})
 	}
 	if !haveSelf {
 		box, err := sealBox(id, id.idHex, id.encPub, id.pqDK.EncapsulationKey(), boardID, gen, key)
 		if err != nil {
 			return err
 		}
-		boxes = append(boxes, map[string]string{"recipient": id.idHex, "box": box})
+		boxes = append(boxes, map[string]string{"recipient": id.idHex, "box": box,
+			"pq": pqSign64(id.idPriv, boxSigMessage(boardID, gen, id.idHex, id.idHex, box))})
 	}
 	if err := e.c.call("POST", "/api/boards/"+url.PathEscape(boardID)+"/keys", map[string]interface{}{
 		"generation": gen, "boxes": boxes,
@@ -594,9 +626,10 @@ func (e *e2eState) runPending() {
 		if err != nil {
 			continue
 		}
+		rcpt := strings.ToLower(p.Recipient.PublicKey)
 		boxes = append(boxes, map[string]interface{}{
-			"board_id": p.BoardID, "generation": p.Generation,
-			"recipient": strings.ToLower(p.Recipient.PublicKey), "box": box,
+			"board_id": p.BoardID, "generation": p.Generation, "recipient": rcpt, "box": box,
+			"pq": pqSign64(id.idPriv, boxSigMessage(p.BoardID, p.Generation, id.idHex, rcpt, box)),
 		})
 	}
 	if len(boxes) == 0 {

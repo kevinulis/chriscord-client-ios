@@ -154,7 +154,25 @@ func (c *Client) UploadLimit() int64 {
 // "upload_progress" {"upload_id","sent","total"} events, CancelUpload
 // stops it, and SendMessage attaches it. Blocks until done — call it off
 // the main thread. Returns JSON {"upload_id","name","mime","size"}.
+//
+// UploadMedia is UploadFile with a picture or video's shape as shown
+// (0, 0 if the app doesn't know — a picture's is then read from the file
+// here). It goes along with it, so every app keeps its space before
+// downloading it.
+func (c *Client) UploadMedia(uploadID, path, name string, width, height int) (string, error) {
+	w, h := fitShape(width, height)
+	if w == 0 && strings.HasPrefix(mimeOf(name), "image/") {
+		w, h = imageShapeOf(path)
+	}
+	return c.upload(uploadID, path, name, w, h)
+}
+
+// UploadFile is UploadMedia without a shape.
 func (c *Client) UploadFile(uploadID, path, name string) (string, error) {
+	return c.UploadMedia(uploadID, path, name, 0, 0)
+}
+
+func (c *Client) upload(uploadID, path, name string, w, h int) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -287,6 +305,7 @@ func (c *Client) UploadFile(uploadID, path, name string) (string, error) {
 		return "", errors.New("upload finished before the file was read")
 	}
 	m := fileMeta{URL: result.URL, Name: name, Mime: mimeOf(name), Size: size, Key: base64.StdEncoding.EncodeToString(key)}
+	m.W, m.H = w, h
 	c.uploads.mu.Lock()
 	c.uploads.files[uploadID] = m
 	c.uploads.mu.Unlock()

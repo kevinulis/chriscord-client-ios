@@ -64,6 +64,16 @@ struct Attachment: Codable, Hashable {
     var size: Int64?
     var encrypted: Bool?
     var missing: Bool?
+    /// Its width and height as shown, if the app that sent it said (apps
+    /// from before don't): the chat keeps its space before it's loaded.
+    var width: Int?
+    var height: Int?
+
+    /// Height over width, from what the sender said.
+    var sentShape: CGFloat? {
+        guard let width, let height, width > 0, height > 0 else { return nil }
+        return CGFloat(height) / CGFloat(width)
+    }
 
     var isImage: Bool { mime.hasPrefix("image/") }
     var isVideo: Bool { mime.hasPrefix("video/") }

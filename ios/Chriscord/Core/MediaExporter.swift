@@ -201,6 +201,33 @@ enum MediaExporter {
         try FileManager.default.copyItem(at: url, to: out)
         return (out, url.lastPathComponent)
     }
+
+    /// A picture's or video's width and height as it's shown (a photo or
+    /// video "turned 90°" has them swapped), sent along with it so every
+    /// app keeps its space in the chat before downloading it. (0, 0) for
+    /// anything else, or if it can't be told.
+    static func shape(of url: URL, name: String) async -> (Int, Int) {
+        let type = UTType(filenameExtension: (name as NSString).pathExtension)
+        if type?.conforms(to: .movie) == true || type?.conforms(to: .video) == true {
+            let asset = AVURLAsset(url: url)
+            guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+                  let loaded = try? await track.load(.naturalSize, .preferredTransform) else { return (0, 0) }
+            let (size, turn) = loaded
+            let shown = CGRect(origin: .zero, size: size).applying(turn).size
+            return fitted(abs(shown.width), abs(shown.height))
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else { return (0, 0) }
+        let orientation = props[kCGImagePropertyOrientation] as? Int ?? 1
+        return orientation >= 5 && orientation <= 8 ? fitted(CGFloat(h), CGFloat(w)) : fitted(CGFloat(w), CGFloat(h))
+    }
+
+    private static func fitted(_ w: CGFloat, _ h: CGFloat) -> (Int, Int) {
+        let w = Int(w.rounded()), h = Int(h.rounded())
+        return w > 0 && h > 0 && w <= 65536 && h <= 65536 ? (w, h) : (0, 0)
+    }
 }
 
 /// A video handed over by the system picker, copied somewhere we can read it.

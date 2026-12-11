@@ -929,7 +929,7 @@ final class ChatStore {
 
     func messageLink(_ m: Message) -> String {
         var base = (connectedDomain ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if !base.contains("://") { base = "http://" + base }
+        if !base.contains("://") { base = "https://" + base }
         return "\(base)/channels/\(m.boardID)/\(m.id)"
     }
 
@@ -1346,8 +1346,9 @@ final class ChatStore {
                     update(id) { $0.thumbnail = img.preparingThumbnail(of: CGSize(width: 160, height: 160)) }
                 }
                 update(id) { $0.name = finalName; $0.state = .uploading }
+                let (w, h) = await MediaExporter.shape(of: url, name: finalName)
                 let core = self.core, path = url.path
-                _ = try await background { try goCall { core.c.uploadFile(id, path: path, name: finalName, error: $0) } }
+                _ = try await background { try goCall { core.c.uploadMedia(id, path: path, name: finalName, width: w, height: h, error: $0) } }
                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
                 update(id) { $0.state = .done; $0.progress = 1 }
             } catch {
