@@ -13,7 +13,7 @@ on:
 jobs:
   build:
     # macOS 27 image with Xcode 27.x (default 27.1; 27.2 selected below)
-    runs-on: xcode-27
+    runs-on: self-hosted
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
